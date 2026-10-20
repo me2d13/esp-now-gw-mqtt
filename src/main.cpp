@@ -191,7 +191,13 @@ void handleSerialEspNow() {
           } else if (strcmp(type, "log") == 0) {
             const char* from    = (*espNowDoc)["from"]    | "ESP32-ESPNOW-GW-TRANS";
             const char* message = (*espNowDoc)["message"] | "";
-            logger.log(message, from);
+            // Skip heartbeat debug logs from the transmitter — the structured
+            // {"type":"heartbeat"} packet already updates lastTransmitterHeartbeatMs.
+            // Forwarding these log lines would just flood the in-memory log store
+            // and the OTEL collector with periodic noise.
+            if (strncmp(message, "Heartbeat from", 14) != 0) {
+              logger.log(message, from);
+            }
 
           } else if (strcmp(type, "heartbeat") == 0) {
             lastTransmitterHeartbeatMs = millis();

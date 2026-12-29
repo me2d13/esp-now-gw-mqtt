@@ -26,7 +26,7 @@
 #define LOG_FLUSH_COUNT_LIMIT 10    // Flush immediately when unsent logs reach this count
 
 // version which appears on the web page
-#define SW_VERSION "0.2" 
+#define SW_VERSION "0.3" 
 
 // Logging endpoint configuration (for SimpleJsonAppender)
 #define LOG_ENDPOINT_URL "http://your-server:5080/api/default/espnow/_json"
@@ -40,10 +40,6 @@
 // #define OTLP_SERVICE_NAME WHO_AM_I
 // #define OTLP_SERVICE_VERSION SW_VERSION
 
-// WiFi connection retry configuration
-#define WIFI_RETRY_DELAY_S 10       // Wait time between WiFi connection attempts in seconds
-#define WIFI_MAX_RETRIES 5          // Maximum number of connection attempts before reboot
-
 // Example MQTT test commands:
 // mosquitto_pub -h YOUR_MQTT_SERVER -t "/esp-now/gw/send" -m "{\"to\":\"YOUR_DEVICE_MAC\",\"message\":{\"channel\":1, \"push\":500}}"
 
@@ -51,6 +47,7 @@
 
 0.1 - initial version
 0.2 - added NTP support & improved logging, OpenTelemetry support, WiFi retry logic
+0.3 - uploads logs in a separate task, automatic recovery from Wi-Fi/MQTT loss, watchdog, reset reason
 
 */
 

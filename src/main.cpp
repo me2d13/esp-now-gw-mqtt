@@ -1,6 +1,9 @@
 #include <Arduino.h>
 #include "wifi-ota-mqtt.h"
 #include <TickTwo.h>
+#include <WiFi.h>
+#include "health.h"
+#include "lineReader.h"
 #include "Logger.h"
 #include "web.h"
 #include "config.h"
@@ -37,6 +40,10 @@
 #define PIN_ESPNOW_SERIAL_TX 27
 
 #define SERIAL_BUFFER_SIZE 500
+#define SERIAL_RX_BUFFER_SIZE 2048      // hardware queue, bridges seconds when loop() is busy
+#define SERIAL_MAX_BYTES_PER_LOOP 1024
+#define WEB_QUEUE_LENGTH 4
+#define TRANSMITTER_SILENT_S (10 * 60)  // the transmitter sends a heartbeat every minute
 #define SERIAL_BAUDRATE 115200
 
 void blinkOnHandler();
@@ -48,11 +55,16 @@ TickTwo timerBlinkOff(blinkOffHandler, 100);
 TickTwo timerHeartbeat(heartbeatHandler, HEART_BEAT_S * 1000);
 
 HardwareSerial espNowSerial(1);
-char espSerialMessageBuffer[SERIAL_BUFFER_SIZE];
-int espSerialMessageBufferIndex = 0;
+static LineReader<SERIAL_BUFFER_SIZE> serialLine;
 
-// Timestamp of the last heartbeat received from the transmitter (0 = never received)
-unsigned long lastTransmitterHeartbeatMs = 0;
+// Messages from the web page. The web server runs in its own task, but only loop() may
+// write to the transmitter, otherwise two messages could get mixed up.
+static QueueHandle_t webQueue = nullptr;
+
+// Timestamp of the last heartbeat received from the transmitter
+static volatile unsigned long lastTransmitterHeartbeatMs = 0;
+static volatile bool transmitterHeartbeatSeen = false;
+static bool transmitterSilent = false;
 // JsonDocument allocated in setup() after heap is ready.
 // Root cause of earlier crash: default 1.25 MB app partition was too small;
 // fixed by switching to min_spiffs.csv (1.875 MB app). 
@@ -62,6 +74,8 @@ static JsonDocument* espNowDoc = nullptr;
 void onMqttMessage(char* topic, byte* payload, unsigned int length);
 void setupSerialEspNow();
 void handleSerialEspNow();
+void handleWebMessages();
+void checkTransmitter();
 
 void setup() {
   pinMode(LED_BUILTIN, OUTPUT);
@@ -70,30 +84,28 @@ void setup() {
   if(!LittleFS.begin(true)){
     Serial.println("LittleFS Mount Failed");
   }
-  logger.println("Booting");
+  logger.logf("Booting, version %s", SW_VERSION);
+  healthBegin();
 
 #ifdef USE_OPENTELEMETRY_LOGGING
-  // Initialize OpenTelemetry logging
   logger.useOpenTelemetryAppender(OTLP_SERVICE_NAME, OTLP_SERVICE_VERSION, OTLP_ENDPOINT);
-  logger.println("OpenTelemetry logging initialized");
 #endif
 
-  connectWifi();
-  syncNtp();
-  setupOTA();
-  setupMqtt();
-  setMqttHandler(onMqttMessage);
-  setupWebServer();
-  setupSerialEspNow();
   espNowDoc = new JsonDocument();
+  webQueue = xQueueCreate(WEB_QUEUE_LENGTH, SERIAL_BUFFER_SIZE);
+  setupSerialEspNow();
+  setupNetwork(onMqttMessage);
+  logger.startFlushTask();
   timerBlinkOn.start();
   timerHeartbeat.start();
+  healthStartWatchdog();
 }
 
 void loop() {
   manageConnections();
   handleSerialEspNow();
-  logger.manageLogFlushing();
+  handleWebMessages();
+  checkTransmitter();
   timerBlinkOn.update();
   timerBlinkOff.update();
   timerHeartbeat.update();
@@ -109,37 +121,51 @@ void blinkOffHandler() {
 }
 
 void heartbeatHandler() {
-  logger.print("Heartbeat from ");
-  logger.println(WHO_AM_I);
+  logger.logf("Heartbeat from %s, uptime %lu s, free heap %u (lowest %u), signal %d dBm, drops: Wi-Fi %u, MQTT %u, logs %u",
+              WHO_AM_I, millis() / 1000, (unsigned) ESP.getFreeHeap(), (unsigned) ESP.getMinFreeHeap(),
+              (int) WiFi.RSSI(), (unsigned) wifiDropCount(), (unsigned) mqttDropCount(),
+              (unsigned) logger.droppedCount());
 }
 
-void sendMessageToSerial(const char* message, const char* source) {
+// Pass a JSON message to the transmitter. Main loop task only.
+static void sendMessageToSerial(const char* message, const char* source) {
   // Strip newlines for serial transmission to avoid splitting the message
   String cleanMsg = String(message);
   cleanMsg.replace("\n", "");
   cleanMsg.replace("\r", "");
-  
-  logger.print("Message arrived via ");
-  logger.print(source);
-  logger.print(": '");
-  logger.print(message);
-  logger.println("'. Passing to serial to TRANS");
-  
-  espNowSerial.println(cleanMsg.c_str());
+
+  if (cleanMsg.length() >= SERIAL_BUFFER_SIZE) {
+    logger.logf("Message via %s rejected, too long (%u bytes)", source, (unsigned) cleanMsg.length());
+    return;
+  }
+
+  logger.log((String("Message arrived via ") + source + ": '" + cleanMsg + "'. Passing to serial to TRANS").c_str());
+  espNowSerial.println(cleanMsg);
+}
+
+bool queueWebMessage(const char* message) {
+  if (webQueue == nullptr || strlen(message) >= SERIAL_BUFFER_SIZE) return false;
+  char item[SERIAL_BUFFER_SIZE] = {0};
+  strcpy(item, message);
+  return xQueueSend(webQueue, item, 0) == pdTRUE;
+}
+
+void handleWebMessages() {
+  char item[SERIAL_BUFFER_SIZE];
+  if (webQueue != nullptr && xQueueReceive(webQueue, item, 0) == pdTRUE) {
+    sendMessageToSerial(item, "Web API");
+  }
 }
 
 void onMqttMessage(char* topic, byte* payload, unsigned int length) {
-  char message[length+1];
-  for (int i = 0; i < length; i++) {
-    message[i] = (char)payload[i];
-  }
-  message[length] = '\0';
-  
+  String message;
+  message.concat((const char*) payload, length);
   String source = "MQTT [" + String(topic) + "]";
-  sendMessageToSerial(message, source.c_str());
+  sendMessageToSerial(message.c_str(), source.c_str());
 }
 
 void setupSerialEspNow() {
+  espNowSerial.setRxBufferSize(SERIAL_RX_BUFFER_SIZE); // must come before begin()
   espNowSerial.begin(SERIAL_BAUDRATE, SERIAL_8N1, PIN_ESPNOW_SERIAL_RX, PIN_ESPNOW_SERIAL_TX);
   logger.print("Serial1 started, pins RX: ");
   logger.print(PIN_ESPNOW_SERIAL_RX);
@@ -148,79 +174,86 @@ void setupSerialEspNow() {
 }
 
 
-// Returns the number of milliseconds since the last transmitter heartbeat was received.
+// Returns the number of seconds since the last transmitter heartbeat was received.
 // Returns -1 if no heartbeat has been received yet.
 long getSecondsSinceLastHeartbeat() {
-  if (lastTransmitterHeartbeatMs == 0) return -1;
+  if (!transmitterHeartbeatSeen) return -1;
   return (long)((millis() - lastTransmitterHeartbeatMs) / 1000);
 }
 
+// Report once when the transmitter goes silent and once when it is back
+void checkTransmitter() {
+  const unsigned long silentFor = (millis() - lastTransmitterHeartbeatMs) / 1000; // since boot if never seen
+  const bool silent = silentFor >= TRANSMITTER_SILENT_S;
+  if (silent == transmitterSilent) return;
+  transmitterSilent = silent;
+  if (silent) {
+    logger.logf("WARNING: no heartbeat from the transmitter for %lu s", silentFor);
+  } else {
+    logger.log("Transmitter heartbeat is back");
+  }
+}
+
+static void handleTransmitterMessage(const char* line) {
+  espNowDoc->clear();
+  DeserializationError err = deserializeJson(*espNowDoc, line);
+  if (err) {
+    logger.logf("TRANS serial parse error: %s", err.c_str());
+    logger.log(line);
+    return;
+  }
+
+  const char* type = (*espNowDoc)["type"] | "";
+
+  if (strcmp(type, "data") == 0) {
+    // Forward only the inner message payload to MQTT
+    String payload;
+    serializeJson((*espNowDoc)["message"], payload);
+    const bool sent = mqttSend(payload.c_str());
+    const char* mac = (*espNowDoc)["mac"] | "?";
+    logger.log((String("TRANS data from ") + mac + (sent ? " passed to MQTT: " : " NOT passed to MQTT, not connected: ") +
+                payload).c_str());
+
+  } else if (strcmp(type, "log") == 0) {
+    const char* from    = (*espNowDoc)["from"]    | "ESP32-ESPNOW-GW-TRANS";
+    const char* message = (*espNowDoc)["message"] | "";
+    // Skip heartbeat debug logs from the transmitter — the structured
+    // {"type":"heartbeat"} packet already updates lastTransmitterHeartbeatMs.
+    // Forwarding these log lines would just flood the in-memory log store
+    // and the OTEL collector with periodic noise.
+    if (strncmp(message, "Heartbeat from", 14) != 0) {
+      logger.log(message, from);
+    }
+
+  } else if (strcmp(type, "heartbeat") == 0) {
+    lastTransmitterHeartbeatMs = millis();
+    transmitterHeartbeatSeen = true;
+
+  } else if (strcmp(type, "response") == 0) {
+    const char* command = (*espNowDoc)["command"] | "?";
+    const char* status  = (*espNowDoc)["status"]  | "?";
+    const char* message = (*espNowDoc)["message"] | "";
+    char buf[120];
+    snprintf(buf, sizeof(buf), "TRANS response: cmd=%s status=%s %s", command, status, message);
+    logger.log(buf, "ESP32-ESPNOW-GW-TRANS");
+
+  } else {
+    logger.logf("TRANS unknown type: %s", type);
+  }
+}
+
 void handleSerialEspNow() {
-  if (espNowSerial.available()) {
-    char incomingByte = espNowSerial.read();
-    if (incomingByte == '\n' || espSerialMessageBufferIndex >= SERIAL_BUFFER_SIZE - 1) {
-      espSerialMessageBuffer[espSerialMessageBufferIndex] = '\0';
-
-      // Strip trailing \r and \n characters
-      int len = espSerialMessageBufferIndex;
-      while (len > 0 && (espSerialMessageBuffer[len - 1] == '\r' || espSerialMessageBuffer[len - 1] == '\n')) {
-        espSerialMessageBuffer[len - 1] = '\0';
-        len--;
-      }
-
-      if (len > 0 && espNowDoc != nullptr) {
-        espNowDoc->clear();
-        DeserializationError err = deserializeJson(*espNowDoc, espSerialMessageBuffer);
-        if (err) {
-          logger.print("TRANS serial parse error: ");
-          logger.println(err.c_str());
-          logger.println(espSerialMessageBuffer);
-        } else {
-          const char* type = (*espNowDoc)["type"] | "";
-
-          if (strcmp(type, "data") == 0) {
-            // Forward only the inner message payload to MQTT
-            String payload;
-            serializeJson((*espNowDoc)["message"], payload);
-            mqttSend(const_cast<char*>(payload.c_str()));
-            logger.print("TRANS data from ");
-            logger.print((*espNowDoc)["mac"] | "?");
-            logger.print(" passed to MQTT: ");
-            logger.println(payload.c_str());
-
-          } else if (strcmp(type, "log") == 0) {
-            const char* from    = (*espNowDoc)["from"]    | "ESP32-ESPNOW-GW-TRANS";
-            const char* message = (*espNowDoc)["message"] | "";
-            // Skip heartbeat debug logs from the transmitter — the structured
-            // {"type":"heartbeat"} packet already updates lastTransmitterHeartbeatMs.
-            // Forwarding these log lines would just flood the in-memory log store
-            // and the OTEL collector with periodic noise.
-            if (strncmp(message, "Heartbeat from", 14) != 0) {
-              logger.log(message, from);
-            }
-
-          } else if (strcmp(type, "heartbeat") == 0) {
-            lastTransmitterHeartbeatMs = millis();
-
-          } else if (strcmp(type, "response") == 0) {
-            const char* command = (*espNowDoc)["command"] | "?";
-            const char* status  = (*espNowDoc)["status"]  | "?";
-            const char* message = (*espNowDoc)["message"] | "";
-            char buf[120];
-            snprintf(buf, sizeof(buf), "TRANS response: cmd=%s status=%s %s", command, status, message);
-            logger.log(buf, "ESP32-ESPNOW-GW-TRANS");
-
-          } else {
-            logger.print("TRANS unknown type: ");
-            logger.println(type);
-          }
-        }
-      }
-
-      espSerialMessageBufferIndex = 0;
-    } else {
-      espSerialMessageBuffer[espSerialMessageBufferIndex] = incomingByte;
-      espSerialMessageBufferIndex++;
+  // Read everything that is waiting, but let the rest of loop() run now and then
+  for (int i = 0; i < SERIAL_MAX_BYTES_PER_LOOP && espNowSerial.available(); i++) {
+    switch (serialLine.feed((char) espNowSerial.read())) {
+      case LineReader<SERIAL_BUFFER_SIZE>::Result::Line:
+        if (serialLine.text()[0] != '\0') handleTransmitterMessage(serialLine.text());
+        break;
+      case LineReader<SERIAL_BUFFER_SIZE>::Result::TooLong:
+        logger.log("TRANS serial message too long, skipped");
+        break;
+      case LineReader<SERIAL_BUFFER_SIZE>::Result::Pending:
+        break;
     }
   }
 }

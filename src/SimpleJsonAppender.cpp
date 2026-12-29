@@ -1,26 +1,16 @@
 #include "SimpleJsonAppender.h"
 #include <Arduino.h>
 #include <HTTPClient.h>
-#include <algorithm>
 #include <sstream>
 #include "config.h"
+#include "logText.h"
 
 // SimpleJsonAppender::serializeEntry implementation (moved from LogEntry::toJson)
 std::string SimpleJsonAppender::serializeEntry(const LogEntry &entry) const {
-    // Remove newline characters from message
-    std::string cleanedMessage = entry.message;
-    cleanedMessage.erase(std::remove(cleanedMessage.begin(), cleanedMessage.end(), '\n'), cleanedMessage.end());
-    cleanedMessage.erase(std::remove(cleanedMessage.begin(), cleanedMessage.end(), '\r'), cleanedMessage.end());
-
-    // Escape double quotes
-    size_t pos = 0;
-    while ((pos = cleanedMessage.find('"', pos)) != std::string::npos) {
-        cleanedMessage.replace(pos, 1, "\\\"");
-        pos += 2; // Move past the escaped quote
-    }
+    std::string cleanedMessage = jsonEscape(entry.message);
 
     // Use explicit job if provided, otherwise default to WHO_AM_I
-    std::string jobField = entry.job.empty() ? WHO_AM_I : entry.job;
+    std::string jobField = entry.job.empty() ? WHO_AM_I : jsonEscape(entry.job);
 
     // Use the human-readable timestamp from LogEntry
     std::string timestamp = entry.getHumanTimestamp();
@@ -47,30 +37,22 @@ std::string SimpleJsonAppender::serializeLogs(const std::deque<LogEntry> &logs, 
     return ss.str();
 }
 
-// SimpleJsonAppender::flushLogsToEndpoint implementation (moved from Logger::flushLogsToEndpoint)
-bool SimpleJsonAppender::flushLogsToEndpoint(const std::string &serializedLogs) {
-    if (serializedLogs == "[]") return true; // Nothing to send
-
+FlushResult SimpleJsonAppender::flushLogsToEndpoint(const std::string &serializedLogs) {
     HTTPClient http;
-    http.begin(LOG_ENDPOINT_URL);
+    http.setReuse(false);
+    http.setConnectTimeout(LOG_HTTP_TIMEOUT_MS);
+    http.setTimeout(LOG_HTTP_TIMEOUT_MS);
+    if (!http.begin(LOG_ENDPOINT_URL)) {
+        return FlushResult::Retry;
+    }
     http.addHeader("Content-Type", "application/json");
     http.setAuthorization(LOG_ENDPOINT_USERNAME, LOG_ENDPOINT_PASSWORD);
-    //Serial.println(serializedLogs.c_str());
-    int httpCode = http.POST(serializedLogs.c_str());
-    bool success = false;
-
-    if (httpCode == 200) {
-        success = true;
-    } else if (httpCode == 400) {
-        // Bad request - don't retry, print body for debugging
-        Serial.println("HTTP 400 Bad Request - problematic log data:");
-        Serial.println(serializedLogs.c_str());
-        success = false; // Return false to indicate the data was bad
-    } else {
-        http.end();
-        return false;
-    }
-
+    int httpCode = http.POST((uint8_t *) serializedLogs.data(), serializedLogs.size());
     http.end();
-    return success;
+
+    if (httpCode >= 200 && httpCode < 300) {
+        return FlushResult::Ok;
+    }
+    Serial.printf("Log export failed with HTTP code: %d\n", httpCode);
+    return isPermanentHttpError(httpCode) ? FlushResult::Rejected : FlushResult::Retry;
 }

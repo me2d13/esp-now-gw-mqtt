@@ -3,13 +3,24 @@
 #include <sstream>
 #include <iomanip>
 
+bool isClockValid(time_t now) {
+    return now > 1700000000; // Nov 2023, anything earlier means the clock was never set
+}
+
+void LogEntry::resolveSystemTime(unsigned long nowMillis, time_t nowTime) {
+    if (systemTimeAvailable || !isClockValid(nowTime)) return;
+    systemTime = nowTime - (time_t) ((nowMillis - millisFromStart) / 1000);
+    systemTimeAvailable = true;
+}
+
 // Get timestamp as ISO 8601 string (YYYY-MM-DDTHH:MM:SS.sssZ)
 std::string LogEntry::getIsoTimestamp() const {
     if (systemTimeAvailable) {
         // Use system time (NTP synchronized)
-        struct tm *timeinfo = gmtime(&systemTime);
+        struct tm timeinfo;
+        gmtime_r(&systemTime, &timeinfo);
         char buffer[32];
-        strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%S", timeinfo);
+        strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%S", &timeinfo);
 
         // Add milliseconds from the captured millisFromStart value
         // Use the milliseconds component from when the log was created
@@ -40,9 +51,10 @@ std::string LogEntry::getIsoTimestamp() const {
 std::string LogEntry::getHumanTimestamp() const {
     if (systemTimeAvailable) {
         // Use system time (NTP synchronized)
-        struct tm *timeinfo = localtime(&systemTime);
+        struct tm timeinfo;
+        localtime_r(&systemTime, &timeinfo);
         char buffer[32];
-        strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", timeinfo);
+        strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", &timeinfo);
         return std::string(buffer);
     } else {
         // Use millis from start

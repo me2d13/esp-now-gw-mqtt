@@ -12,7 +12,7 @@ public:
 
     std::string serializeLogs(const std::deque<LogEntry> &logs, uint32_t fromId) const override;
 
-    bool flushLogsToEndpoint(const std::string &serializedLogs) override;
+    FlushResult flushLogsToEndpoint(const std::string &serializedLogs) override;
 };
 
 #endif // SIMPLE_JSON_APPENDER_H

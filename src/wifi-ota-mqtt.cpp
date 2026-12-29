@@ -1,273 +1,193 @@
 #include <Arduino.h>
 #include <ArduinoOTA.h>
-#include "config.h"
-#include <PubSubClient.h>
-#include "wifi-ota-mqtt.h"
-#include "Logger.h"
-#include <time.h>
 #include <LittleFS.h>
+#include <PubSubClient.h>
+#include <WiFi.h>
+#include <time.h>
+#include "config.h"
+#include "health.h"
+#include "Logger.h"
+#include "recoveryPolicy.h"
+#include "web.h"
+#include "wifi-ota-mqtt.h"
 
-// NTP server settings
-const char* ntpServer = "pool.ntp.org";
-const long gmtOffset_sec = 0; // Force UTC (GMT)
-const int daylightOffset_sec = 0; 
+// Retained "online"/"offline". The broker publishes "offline" itself if the gateway disappears.
+#ifndef MQTT_STATUS_TOPIC
+#define MQTT_STATUS_TOPIC "/esp-now/gw/status"
+#endif
 
-WiFiClient espClient;
-PubSubClient mqttClient(espClient);
+#define NTP_SERVER "pool.ntp.org"
+#define MQTT_BUFFER_SIZE 1024      // the library default of 256 silently drops longer messages
+#define MQTT_SOCKET_TIMEOUT_S 5    // longest wait for a broker that accepts but does not answer
 
-unsigned long lastMqttConnectionAttempt = 0;
-int mqttConnectionAttemptIntervalSeconds = 30;
-unsigned long lastWifiConnectionAttempt = 0;
-int wifiReconnectionIntervalSeconds = 30;
+static WiFiClient espClient;
+static PubSubClient mqttClient(espClient);
+static RecoveryPolicy recovery;
 
-mqttHandlerType mqttHandler = NULL;
+static bool wifiUp = false;
+static bool mqttUp = false;
+static bool servicesStarted = false;
+static uint32_t wifiDrops = 0;
+static uint32_t mqttDrops = 0;
+static volatile uint8_t lastDisconnectReason = 0;
 
-void callback(char* topic, byte* payload, unsigned int length);
-void attemptMqtt();
-void attemptWifiReconnection();
-
-void scanAndLogNetworks();
-
-void connectWifi() {
-    WiFi.mode(WIFI_STA);
-
-    logger.print("Attempting to connect to WiFi SSID: ");
-    logger.println(WIFI_SSID);
-
-    int retryCount = 0;
-
-    while (retryCount < WIFI_MAX_RETRIES) {
-        WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-
-        logger.print("WiFi connection attempt ");
-        logger.print(retryCount + 1);
-        logger.print("/");
-        logger.println(WIFI_MAX_RETRIES);
-
-        // Wait for connection with timeout
-        unsigned long startTime = millis();
-        while (WiFi.status() != WL_CONNECTED && millis() - startTime < 30000) {
-            // 30 second timeout
-            delay(500);
-            logger.print(".");
-        }
-
-        if (WiFi.status() == WL_CONNECTED) {
-            logger.println();
-            logger.println("WiFi connected successfully!");
-            char message[100];
-            sprintf(message, "IP address: %d.%d.%d.%d", WiFi.localIP()[0], WiFi.localIP()[1], WiFi.localIP()[2],
-                    WiFi.localIP()[3]);
-            logger.println(message);
-            return;
-        }
-
-        logger.println();
-        logger.print("WiFi connection failed. Status: ");
-        logger.println(WiFi.status());
-
-        // Scan and log available networks to help with debugging
-        scanAndLogNetworks();
-
-        retryCount++;
-
-        if (retryCount < WIFI_MAX_RETRIES) {
-            logger.print("Waiting ");
-            logger.print(WIFI_RETRY_DELAY_S);
-            logger.println(" seconds before retry...");
-            delay(WIFI_RETRY_DELAY_S * 1000);
-        }
-    }
-
-    // All retry attempts failed, reboot the chip
-    logger.print("Failed to connect to WiFi after ");
-    logger.print(WIFI_MAX_RETRIES);
-    logger.println(" attempts. Rebooting...");
-    delay(5000);
-    ESP.restart();
+static void setupOTA() {
+    ArduinoOTA.setHostname("ESP32-ESPNOW-GW-OTA");
+    ArduinoOTA.onStart([]() {
+        const bool filesystem = ArduinoOTA.getCommand() != U_FLASH;
+        if (filesystem) LittleFS.end();
+        logger.logf("OTA update started: %s", filesystem ? "filesystem" : "firmware");
+    });
+    ArduinoOTA.onEnd([]() { logger.log("OTA update finished, restarting"); });
+    ArduinoOTA.onProgress([](unsigned int, unsigned int) {
+        // The whole update runs inside one loop() pass
+        healthFeedWatchdog();
+    });
+    ArduinoOTA.onError([](ota_error_t error) { logger.logf("OTA update failed, error %u", (unsigned) error); });
 }
 
-void setupOTA() {
-    ArduinoOTA.setHostname("ESP32-ESPNOW-GW-OTA");
-    //ArduinoOTA.setPassword("admin");
-    ArduinoOTA.onStart([]() {
-        String type;
-        if (ArduinoOTA.getCommand() == U_FLASH) {
-            type = "sketch";
-        } else { // U_SPIFFS
-            type = "filesystem";
-            LittleFS.end();
-        }
-        // NOTE: if updating SPIFFS this would be the place to unmount SPIFFS using SPIFFS.end()
-        logger.print("Start updating ");
-        logger.println(type.c_str());
-    });
-    ArduinoOTA.onEnd([]() {
-        logger.println("End");
-    });
-    ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
-        Serial.printf("Progress: %u%%\r", (progress / (total / 100)));
-    });
-    ArduinoOTA.onError([](ota_error_t error) {
-        logger.print("Ota error: ");
-        if (error == OTA_AUTH_ERROR) {
-            logger.println("Auth Failed");
-        } else if (error == OTA_BEGIN_ERROR) {
-            logger.println("Begin Failed");
-        } else if (error == OTA_CONNECT_ERROR) {
-            logger.println("Connect Failed");
-        } else if (error == OTA_RECEIVE_ERROR) {
-            logger.println("Receive Failed");
-        } else if (error == OTA_END_ERROR) {
-            logger.println("End Failed");
-        }
-    });
+static void beginWifi() { WiFi.begin(WIFI_SSID, WIFI_PASSWORD); }
+
+static void retryWifi() {
+    logger.logf("Wi-Fi not connected (status %d, last disconnect reason %u), retrying",
+                (int) WiFi.status(), (unsigned) lastDisconnectReason);
+    WiFi.disconnect();
+    beginWifi();
+}
+
+// Is our network visible at all, and how strong? Takes a few seconds, but we are offline anyway.
+static void logNetworkVisibility() {
+    const int count = WiFi.scanNetworks();
+    int best = 0;
+    for (int i = 0; i < count; i++) {
+        if (WiFi.SSID(i) == WIFI_SSID && (best == 0 || WiFi.RSSI(i) > best)) best = WiFi.RSSI(i);
+    }
+    if (count < 0) {
+        logger.logf("Wi-Fi scan failed (%d)", count);
+    } else if (best == 0) {
+        logger.logf("Wi-Fi scan: %d networks, but not %s", count, WIFI_SSID);
+    } else {
+        logger.logf("Wi-Fi scan: %s visible at %d dBm", WIFI_SSID, best);
+    }
+    WiFi.scanDelete();
+}
+
+static void resetWifi() {
+    logger.log("Resetting the Wi-Fi radio");
+    espClient.stop();
+    WiFi.disconnect();
+    logNetworkVisibility();
+    WiFi.mode(WIFI_OFF);
+    delay(200);
+    WiFi.mode(WIFI_STA);
+    beginWifi();
+}
+
+static void onWifiUp() {
+    logger.logf("Wi-Fi connected, IP %s, signal %d dBm", WiFi.localIP().toString().c_str(), (int) WiFi.RSSI());
+    if (!servicesStarted) {
+        servicesStarted = true;
+        configTime(0, 0, NTP_SERVER); // UTC, keeps itself synchronized
+        setupOTA();
+        setupWebServer();
+    } else {
+        ArduinoOTA.end(); // the listener may not survive a radio reset
+    }
     ArduinoOTA.begin();
 }
 
-void setupMqtt() {
+static void connectMqtt() {
+    if (!mqttClient.connect(WHO_AM_I, MQTT_STATUS_TOPIC, 0, true, "offline")) {
+        logger.logf("MQTT connection failed with state %d", mqttClient.state());
+        return;
+    }
+    if (!mqttClient.subscribe(MQTT_SUB_TOPIC)) {
+        logger.log("MQTT subscribe failed, reconnecting");
+        mqttClient.disconnect();
+        return;
+    }
+    mqttClient.publish(MQTT_STATUS_TOPIC, "online", true);
+
+    char message[100];
+    const String ip = WiFi.localIP().toString();
+    snprintf(message, sizeof(message), "%s connected on IP: %s", WHO_AM_I, ip.c_str());
+    mqttClient.publish(MQTT_LOG_TOPIC, message);
+    snprintf(message, sizeof(message), "ESP-NOW mqtt gateway IP: %s", ip.c_str());
+    mqttClient.publish(MQTT_GLOBAL_LOG_TOPIC, message);
+    logger.log("MQTT ready");
+    healthConfirmFirmware();
+}
+
+void setupNetwork(mqttHandlerType handler) {
     mqttClient.setServer(MQTT_SERVER, 1883);
-    mqttClient.setCallback(callback);
-    attemptMqtt();
-}
-
-void attemptMqtt() {
-    if (!mqttClient.connected()) {
-        logger.println("Attempting connection to MQTT...");
-        if (mqttClient.connect(WHO_AM_I)) {
-            char message[100];
-            logger.println("connected");
-            mqttClient.subscribe(MQTT_SUB_TOPIC);
-            sprintf(message, "%s connected on IP: %d.%d.%d.%d", WHO_AM_I, WiFi.localIP()[0], WiFi.localIP()[1], WiFi.localIP()[2], WiFi.localIP()[3]);
-            mqttClient.publish(MQTT_LOG_TOPIC, message);
-            logger.println("MQTT ready");
-            // publish IP address once to MQTT_GLOBAL_LOG_TOPIC in meaninful format
-            sprintf(message, "ESP-NOW mqtt gateway IP: %d.%d.%d.%d", WiFi.localIP()[0], WiFi.localIP()[1], WiFi.localIP()[2], WiFi.localIP()[3]);
-            mqttClient.publish(MQTT_GLOBAL_LOG_TOPIC, message);
-        } else {
-            logger.print("failed with state ");
-            logger.println(mqttClient.state());
-            logger.print("Next attempt in ");
-            logger.print(mqttConnectionAttemptIntervalSeconds);
-            logger.println(" seconds");
-            lastMqttConnectionAttempt = millis();
-        }
+    mqttClient.setCallback(handler);
+    mqttClient.setSocketTimeout(MQTT_SOCKET_TIMEOUT_S);
+    if (!mqttClient.setBufferSize(MQTT_BUFFER_SIZE)) {
+        logger.log("ERROR: no memory for the MQTT buffer");
     }
-}
 
-void attemptWifiReconnection() {
-    if (WiFi.status() != WL_CONNECTED) {
-        logger.println("Attempting WiFi reconnection...");
-        WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-        unsigned long startTime = millis();
-        while (WiFi.status() != WL_CONNECTED && millis() - startTime < 30000) {
-            delay(500);
-            logger.print(".");
-        }
-        if (WiFi.status() == WL_CONNECTED) {
-            logger.println();
-            logger.println("WiFi reconnected successfully!");
-            char message[100];
-            sprintf(message, "IP address: %d.%d.%d.%d", WiFi.localIP()[0], WiFi.localIP()[1], WiFi.localIP()[2],
-                    WiFi.localIP()[3]);
-            logger.println(message);
-        } else {
-            logger.println();
-            logger.print("WiFi reconnection failed. Status: ");
-            logger.println(WiFi.status());
-            logger.print("Next attempt in ");
-            logger.print(wifiReconnectionIntervalSeconds);
-            logger.println(" seconds");
-            lastWifiConnectionAttempt = millis();
-        }
-    }
+    WiFi.persistent(false);
+    WiFi.setAutoReconnect(false); // recoveryPolicy decides; two reconnect loops disturb each other
+    WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
+        lastDisconnectReason = info.wifi_sta_disconnected.reason;
+    }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+    WiFi.mode(WIFI_STA);
+    logger.logf("Connecting to Wi-Fi %s", WIFI_SSID);
+    beginWifi();
+    recovery.start(millis(), healthRecoveryReboots());
 }
 
 void manageConnections() {
-    if (WiFi.status() != WL_CONNECTED && millis() - lastWifiConnectionAttempt > wifiReconnectionIntervalSeconds *
-        1000) {
-        attemptWifiReconnection();
-    }
-    if (WiFi.status() == WL_CONNECTED && !mqttClient.connected() && millis() - lastMqttConnectionAttempt >
-        mqttConnectionAttemptIntervalSeconds * 1000) {
-        attemptMqtt();
-    }
-    ArduinoOTA.handle();
-    mqttClient.loop();
-}
-
-void callback(char* topic, byte* payload, unsigned int length) {
-    logger.print("MQTT message arrived [");
-    logger.print(topic);
-    logger.print("] ");
-    for (int i = 0; i < length; i++) {
-        logger.print((char)payload[i]);
-    }
-    logger.println();
-    if (mqttHandler != NULL) {
-        mqttHandler(topic, payload, length);
-    }
-}
-
-void setMqttHandler(mqttHandlerType handler) {
-    mqttHandler = handler;
-}
-
-void mqttLog(char *message) {
-    mqttClient.publish(MQTT_LOG_TOPIC, message);
-}
-
-void mqttSend(char *message) {
-    mqttClient.publish(MQTT_PUB_TOPIC, message);
-}
-
-void syncNtp() {
-    // Initialize time via NTP
-    configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
-    logger.log("Time synchronized with NTP server.");
-    // Log initial time
-    struct tm timeinfo;
-    if (getLocalTime(&timeinfo)) {
-        char timeStr[20];
-        strftime(timeStr, sizeof(timeStr), "%Y-%m-%d %H:%M:%S", &timeinfo);
-        logger.log("Current time: " + std::string(timeStr));
-    } else {
-        logger.log("Failed to obtain time.");
-    }
-}
-
-void scanAndLogNetworks() {
-    logger.println("Scanning for available WiFi networks...");
-    int networkCount = WiFi.scanNetworks();
-
-    if (networkCount == -1) {
-        logger.println("WiFi scan failed: Scan in progress (try again later)");
-    } else if (networkCount == -2) {
-        logger.println("WiFi scan failed: Generic scan failure");
-    } else if (networkCount < 0) {
-        logger.print("WiFi scan failed with unknown error code: ");
-        logger.println(networkCount);
-    } else if (networkCount == 0) {
-        logger.println("No networks found");
-    } else {
-        logger.print("Found ");
-        logger.print(networkCount);
-        logger.println(" networks:");
-
-        for (int i = 0; i < networkCount; ++i) {
-            logger.print("  ");
-            logger.print(i + 1);
-            logger.print(": ");
-            logger.print(WiFi.SSID(i).c_str());
-            logger.print(" (");
-            logger.print(WiFi.RSSI(i));
-            logger.print(" dBm) ");
-            logger.print(WiFi.encryptionType(i) == WIFI_AUTH_OPEN ? "Open" : "Encrypted");
-            logger.println();
+    const bool wifiNow = WiFi.status() == WL_CONNECTED;
+    if (wifiNow != wifiUp) {
+        wifiUp = wifiNow;
+        if (wifiUp) {
+            onWifiUp();
+        } else {
+            wifiDrops++;
+            logger.logf("Wi-Fi lost, reason %u", (unsigned) lastDisconnectReason);
         }
     }
-    // Clean up scan results (only if scan was successful)
-    if (networkCount > 0) {
-        WiFi.scanDelete();
+
+    // loop() also answers keep-alives and notices a dead connection
+    const bool mqttNow = wifiUp && mqttClient.loop();
+    if (mqttUp && !mqttNow) {
+        mqttDrops++;
+        logger.logf("MQTT lost, state %d", mqttClient.state());
     }
+    mqttUp = mqttNow;
+
+    const uint32_t now = millis();
+    switch (recovery.step(now, wifiUp, mqttUp)) {
+        case RecoveryPolicy::Action::WifiRetry:
+            retryWifi();
+            break;
+        case RecoveryPolicy::Action::WifiReset:
+            resetWifi();
+            break;
+        case RecoveryPolicy::Action::MqttConnect:
+            connectMqtt();
+            break;
+        case RecoveryPolicy::Action::RebootWifi:
+            healthReboot(RebootReason::WifiLost);
+            break;
+        case RecoveryPolicy::Action::RebootMqtt:
+            healthReboot(RebootReason::MqttLost);
+            break;
+        case RecoveryPolicy::Action::None:
+            break;
+    }
+    if (healthRecoveryReboots() > 0 && recovery.isStable(now)) {
+        healthClearRecoveryReboots();
+    }
+
+    if (wifiUp) ArduinoOTA.handle();
 }
+
+bool isMqttConnected() { return mqttUp; }
+
+bool mqttSend(const char *message) { return mqttClient.publish(MQTT_PUB_TOPIC, message); }
+
+uint32_t wifiDropCount() { return wifiDrops; }
+
+uint32_t mqttDropCount() { return mqttDrops; }

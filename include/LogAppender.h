@@ -44,6 +44,10 @@ public:
     // Get timestamp as human-readable string (YYYY-MM-DD HH:MM:SS or HH:MM:SS.mmm)
     std::string getHumanTimestamp() const;
 
+    // Entries logged before the clock was set only carry millis(). Once the clock is valid,
+    // derive the real time so boot messages are stored under the right date.
+    void resolveSystemTime(unsigned long nowMillis, time_t nowTime);
+
     // Get timestamp as nanoseconds since Unix epoch (for OpenTelemetry)
     uint64_t getNanosTimestamp() const;
 
@@ -51,6 +55,15 @@ public:
     uint64_t getSecondsTimestamp() const;
 
     // future extension: std::string level, std::string loggerName
+};
+
+// True once NTP has set the clock. Never blocks (unlike getLocalTime, which waits up to 5 s).
+bool isClockValid(time_t now);
+
+enum class FlushResult {
+    Ok, // stored by the endpoint
+    Retry, // temporary problem, keep the logs and try later
+    Rejected // endpoint refused this data, sending it again would fail the same way
 };
 
 // Interface for log appenders that handle endpoint-specific formatting and sending
@@ -65,7 +78,7 @@ public:
     virtual std::string serializeLogs(const std::deque<LogEntry> &logs, uint32_t fromId) const = 0;
 
     // Send logs to the endpoint
-    virtual bool flushLogsToEndpoint(const std::string &serializedLogs) = 0;
+    virtual FlushResult flushLogsToEndpoint(const std::string &serializedLogs) = 0;
 };
 
 #endif // LOG_APPENDER_H

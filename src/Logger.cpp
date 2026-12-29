@@ -1,10 +1,15 @@
 #include "Logger.h"
 #include <Arduino.h>
 #include <time.h>
+#include <stdarg.h>
 #include <memory>
+#include <WiFi.h>
 #include "config.h"
 
-#define USE_NTP true
+#define LOG_FLUSH_BATCH 20                          // entries per upload, limits memory use
+#define LOG_RETRY_MIN_MS (30UL * 1000)              // wait after a failed upload, doubles up to:
+#define LOG_RETRY_MAX_MS (10UL * 60 * 1000)
+#define LOG_CLOCK_WAIT_MS (2UL * 60 * 1000)         // hold uploads this long for NTP after boot
 
 Logger logger;
 
@@ -46,10 +51,9 @@ LogEntry Logger::log(const std::string &message, const std::string &job) {
         }
     }
 
-    // Check if NTP time is available
-    struct tm timeinfo = {};
-    LogEntry entry = (USE_NTP && getLocalTime(&timeinfo))
-                         ? LogEntry(m_logCounter, currentMillis, mktime(&timeinfo), cleanedMessage, job) // NTP time available
+    const time_t now = time(nullptr);
+    LogEntry entry = isClockValid(now)
+                         ? LogEntry(m_logCounter, currentMillis, now, cleanedMessage, job) // NTP time available
                          : LogEntry(m_logCounter, currentMillis, cleanedMessage, job); // No NTP time
 
     m_logs.push_back(entry);
@@ -64,6 +68,15 @@ LogEntry Logger::log(const std::string &message, const std::string &job) {
         m_logs.pop_front();
     }
     return entry;
+}
+
+void Logger::logf(const char *format, ...) {
+    char buffer[256];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(buffer, sizeof(buffer), format, args);
+    va_end(args);
+    log(std::string(buffer));
 }
 
 // Retrieve all log entries
@@ -126,60 +139,84 @@ void Logger::print(const char message)
     print(std::string(1, message));
 }
 
-bool Logger::flushLogs() {
-    if (!m_appender) return false;
-
-    std::string serializedLogs;
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        serializedLogs = m_appender->serializeLogs(m_logs, m_lastFlushedCounter);
+void Logger::startFlushTask() {
+    // Core 0, lowest useful priority: the main loop runs on core 1
+    if (xTaskCreatePinnedToCore(flushTask, "logflush", 10240, this, 1, nullptr, 0) != pdPASS) {
+        log("ERROR: log upload task could not be started");
     }
-
-    bool success = m_appender->flushLogsToEndpoint(serializedLogs);
-
-    if (success) {
-        // Update counters only on success
-        std::lock_guard<std::mutex> lock(m_mutex);
-        for (const auto &entry: m_logs) {
-            if (entry.id > m_lastFlushedCounter) {
-                m_lastFlushedCounter = entry.id;
-            }
-        }
-        m_lastFlushTime = millis();
-    }
-
-    return success;
 }
 
-void Logger::manageLogFlushing() {
-    uint32_t unsentCount = 0;
-    unsigned long currentTime = millis();
-    bool shouldFlush = false;
+void Logger::flushTask(void *self) {
+    Logger *logger = static_cast<Logger *>(self);
+    unsigned long retryDelay = 0;
+    unsigned long lastFailure = 0;
 
-    // Check conditions under lock
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        if (WiFi.status() != WL_CONNECTED) continue;
+        if (!isClockValid(time(nullptr)) && millis() < LOG_CLOCK_WAIT_MS) continue;
+        if (retryDelay > 0 && millis() - lastFailure < retryDelay) continue;
+        if (!logger->isFlushDue()) continue;
+
+        FlushResult result;
+        try {
+            result = logger->flushLogs();
+        } catch (const std::bad_alloc &) {
+            Serial.println("Log upload skipped: out of memory");
+            result = FlushResult::Retry;
+        }
+
+        if (result == FlushResult::Retry) {
+            lastFailure = millis();
+            retryDelay = retryDelay == 0 ? LOG_RETRY_MIN_MS : std::min(retryDelay * 2, LOG_RETRY_MAX_MS);
+        } else {
+            retryDelay = 0;
+        }
+    }
+}
+
+bool Logger::isFlushDue() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    const uint32_t unsent = m_logCounter - m_lastFlushedCounter;
+    return unsent >= LOG_FLUSH_COUNT_LIMIT ||
+           (unsent > 0 && millis() - m_lastFlushTime >= LOG_FLUSH_TIMEOUT_S * 1000UL);
+}
+
+FlushResult Logger::flushLogs() {
+    std::deque<LogEntry> batch;
+    uint32_t alreadyFlushed;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-
-        // Calculate unsent logs count
-        unsentCount = m_logCounter - m_lastFlushedCounter;
-
-        // No unsent logs, nothing to do
-        if (unsentCount == 0) return;
-
-        // Check if we've reached the count limit
-        if (unsentCount >= LOG_FLUSH_COUNT_LIMIT) {
-            shouldFlush = true;
+        alreadyFlushed = m_lastFlushedCounter;
+        for (const auto &entry: m_logs) {
+            if (entry.id <= m_lastFlushedCounter) continue;
+            batch.push_back(entry);
+            if (batch.size() >= LOG_FLUSH_BATCH) break;
         }
-        // Check if timeout has expired
-        else if (currentTime - m_lastFlushTime >= (LOG_FLUSH_TIMEOUT_S * 1000)) {
-            shouldFlush = true;
+        if (batch.empty()) {
+            m_lastFlushedCounter = m_logCounter; // unsent entries were cleared
+            return FlushResult::Ok;
         }
     }
 
-    // Flush without holding the lock
-    if (shouldFlush) {
-        flushLogs();
+    const unsigned long nowMillis = millis();
+    const time_t nowTime = time(nullptr);
+    for (auto &entry: batch) {
+        entry.resolveSystemTime(nowMillis, nowTime);
     }
+
+    // The network part runs without holding the lock
+    const FlushResult result = m_appender->flushLogsToEndpoint(m_appender->serializeLogs(batch, 0));
+    if (result == FlushResult::Retry) return result;
+
+    // Entries that fell out of the full buffer before they could be sent
+    m_droppedCount += batch.front().id - alreadyFlushed - 1;
+    if (result == FlushResult::Rejected) m_droppedCount += batch.size();
+
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_lastFlushedCounter = batch.back().id;
+    m_lastFlushTime = millis();
+    return result;
 }
 
 // Convenience functions to switch appenders

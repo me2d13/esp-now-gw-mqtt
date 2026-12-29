@@ -2,9 +2,8 @@
 #include <Arduino.h>
 #include <HTTPClient.h>
 #include <WiFi.h>
-#include <algorithm>
 #include <sstream>
-#include <time.h>
+#include "logText.h"
 
 // OpenTelemetryAppender implementation
 OpenTelemetryAppender::OpenTelemetryAppender(const std::string &serviceName, const std::string &serviceVersion,
@@ -15,14 +14,14 @@ OpenTelemetryAppender::OpenTelemetryAppender(const std::string &serviceName, con
 std::string OpenTelemetryAppender::serializeEntry(const LogEntry &entry) const {
     std::stringstream otlp;
 
-    // Get timestamp as nanoseconds - no parsing needed!
-    uint64_t timeNanos = entry.getNanosTimestamp();
+    // 0 means "unknown" in OTLP; sending millis() as a date would file the entry under 1970
+    uint64_t timeNanos = entry.systemTimeAvailable ? entry.getNanosTimestamp() : 0;
 
     // Escape the message
     std::string escapedMessage = escapeJsonString(entry.message);
 
     // Use job field or service name
-    std::string serviceName = entry.job.empty() ? m_serviceName : entry.job;
+    std::string serviceName = entry.job.empty() ? m_serviceName : escapeJsonString(entry.job);
 
     // Create OTLP log record
     otlp << "{"
@@ -141,65 +140,25 @@ std::string OpenTelemetryAppender::serializeLogs(const std::deque<LogEntry> &log
     return otlp.str();
 }
 
-bool OpenTelemetryAppender::flushLogsToEndpoint(const std::string &serializedLogs) {
-    // Check if there are no logs to send
-    if (serializedLogs.find("\"logRecords\":[]") != std::string::npos) {
-        return true; // No logs to send
-    }
-
+FlushResult OpenTelemetryAppender::flushLogsToEndpoint(const std::string &serializedLogs) {
     HTTPClient http;
-    http.begin(m_otlpEndpoint.c_str());
+    http.setReuse(false);
+    http.setConnectTimeout(LOG_HTTP_TIMEOUT_MS);
+    http.setTimeout(LOG_HTTP_TIMEOUT_MS);
+    if (!http.begin(m_otlpEndpoint.c_str())) {
+        return FlushResult::Retry;
+    }
     http.addHeader("Content-Type", "application/json");
-
-    // Add any authentication headers if needed
-    // http.addHeader("Authorization", "Bearer your-token");
-
-    int httpCode = http.POST(serializedLogs.c_str());
-    bool success = false;
+    int httpCode = http.POST((uint8_t *) serializedLogs.data(), serializedLogs.size());
+    http.end();
 
     if (httpCode >= 200 && httpCode < 300) {
-        success = true;
-    } else if (httpCode == 400) {
-        // Bad request - print for debugging
-        Serial.println("OTLP HTTP 400 Bad Request - problematic log data:");
-        Serial.println(serializedLogs.c_str());
-        success = false;
-    } else {
-        Serial.print("OTLP export failed with HTTP code: ");
-        Serial.println(httpCode);
-        http.end();
-        return false;
+        return FlushResult::Ok;
     }
-
-    http.end();
-    return success;
+    Serial.printf("OTLP export failed with HTTP code: %d\n", httpCode);
+    return isPermanentHttpError(httpCode) ? FlushResult::Rejected : FlushResult::Retry;
 }
 
 std::string OpenTelemetryAppender::escapeJsonString(const std::string &str) const {
-    std::string escaped = str;
-
-    // Remove newline characters
-    escaped.erase(std::remove(escaped.begin(), escaped.end(), '\n'), escaped.end());
-    escaped.erase(std::remove(escaped.begin(), escaped.end(), '\r'), escaped.end());
-
-    // Escape double quotes
-    size_t pos = 0;
-    while ((pos = escaped.find('"', pos)) != std::string::npos) {
-        escaped.replace(pos, 1, "\\\"");
-        pos += 2; // Move past the escaped quote
-    }
-
-    // Escape backslashes
-    pos = 0;
-    while ((pos = escaped.find('\\', pos)) != std::string::npos) {
-        // Skip already escaped quotes
-        if (pos + 1 < escaped.length() && escaped[pos + 1] == '"') {
-            pos += 2;
-            continue;
-        }
-        escaped.replace(pos, 1, "\\\\");
-        pos += 2;
-    }
-
-    return escaped;
+    return jsonEscape(str);
 }

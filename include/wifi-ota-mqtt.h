@@ -1,21 +1,20 @@
 #pragma once
 
-typedef void (*mqttHandlerType)(char *topic, byte *payload, unsigned int length);
+#include <stdint.h>
 
-void connectWifi();
+typedef void (*mqttHandlerType)(char *topic, uint8_t *payload, unsigned int length);
 
-void setupOTA();
+// Start connecting. Returns immediately, the rest happens in manageConnections().
+void setupNetwork(mqttHandlerType handler);
 
-void setupMqtt();
-
+// Keep Wi-Fi, MQTT and OTA running. Call from every loop().
 void manageConnections();
 
-void attemptWifiReconnection();
+bool isMqttConnected();
 
-void setMqttHandler(mqttHandlerType handler);
+// Publish a message received from the radio. Returns false if it could not be sent.
+bool mqttSend(const char *message);
 
-void mqttLog(char *message);
-
-void mqttSend(char *message);
-
-void syncNtp();
+// How often each connection was lost since boot
+uint32_t wifiDropCount();
+uint32_t mqttDropCount();

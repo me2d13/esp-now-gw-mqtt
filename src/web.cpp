@@ -6,6 +6,10 @@
 #include "web.h"
 #include "Logger.h"
 #include "apiAbout.h"
+#include "health.h"
+#include "wifi-ota-mqtt.h"
+
+#define MAX_SEND_BODY 499
 
 
 AsyncWebServer server(80);
@@ -53,41 +57,49 @@ void setupWebServer() {
     long age = getSecondsSinceLastHeartbeat();
     doc["transmitter_heartbeat_age_s"] = age; // -1 means never received
     
-    // Also expose the absolute unix timestamp of the last heartbeat
-    if (age >= 0) {
-      struct tm timeinfo = {};
-      if (getLocalTime(&timeinfo)) {
-        char iso[25];
-        strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%SZ", &timeinfo);
-        // The NTP time at the moment of the last heartbeat (approximated)
-        time_t now = mktime(&timeinfo);
-        time_t hbTime = now - (time_t)age;
-        struct tm hbTm;
-        gmtime_r(&hbTime, &hbTm);
-        char hbIso[25];
-        strftime(hbIso, sizeof(hbIso), "%Y-%m-%dT%H:%M:%SZ", &hbTm);
-        doc["transmitter_last_heartbeat_iso"] = hbIso;
-      }
+    // Also expose the absolute time of the last heartbeat
+    const time_t now = time(nullptr);
+    if (age >= 0 && isClockValid(now)) {
+      const time_t hbTime = now - (time_t)age;
+      struct tm hbTm;
+      gmtime_r(&hbTime, &hbTm);
+      char hbIso[25];
+      strftime(hbIso, sizeof(hbIso), "%Y-%m-%dT%H:%M:%SZ", &hbTm);
+      doc["transmitter_last_heartbeat_iso"] = hbIso;
     }
+
+    doc["reset_reason"] = healthResetReason();
+    doc["mqtt_connected"] = isMqttConnected();
+    doc["wifi_rssi"] = WiFi.RSSI();
+    doc["wifi_drops"] = wifiDropCount();
+    doc["mqtt_drops"] = mqttDropCount();
+    doc["free_heap"] = ESP.getFreeHeap();
+    doc["min_free_heap"] = ESP.getMinFreeHeap();
+    doc["dropped_logs"] = logger.droppedCount();
     
     String response;
     serializeJson(doc, response);
     request->send(200, "application/json", response);
   });
 
-  // API: Send message to Serial
+  // API: Send message to the transmitter
   server.on("/api/send", HTTP_POST, [](AsyncWebServerRequest * request) {
-      request->send(200, "application/json", "{\"status\":\"ok\"}");
+      // Runs after the whole body has arrived
+      const char* message = (const char*)request->_tempObject;
+      if (message == nullptr) {
+          request->send(400, "application/json", "{\"error\":\"Missing or too long message\"}");
+      } else if (!queueWebMessage(message)) {
+          request->send(503, "application/json", "{\"error\":\"Busy, try again\"}");
+      } else {
+          request->send(200, "application/json", "{\"status\":\"ok\"}");
+      }
   }, NULL, [](AsyncWebServerRequest * request, uint8_t * data, size_t len, size_t index, size_t total) {
-      if (index == 0) {
-          // Store message in a temp buffer if needed, but for small messages we can just use data
-          char* msg = (char*)malloc(len + 1);
-          if (msg) {
-              memcpy(msg, data, len);
-              msg[len] = '\0';
-              sendMessageToSerial(msg, "Web API");
-              free(msg);
-          }
+      // The body can arrive in several pieces. The request frees _tempObject itself.
+      if (index == 0 && total <= MAX_SEND_BODY && request->_tempObject == nullptr) {
+          request->_tempObject = calloc(total + 1, 1);
+      }
+      if (request->_tempObject != nullptr && index + len <= total) {
+          memcpy((char*)request->_tempObject + index, data, len);
       }
   });
 

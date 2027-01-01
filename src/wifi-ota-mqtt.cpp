@@ -188,6 +188,10 @@ bool isMqttConnected() { return mqttUp; }
 
 bool mqttSend(const char *message) { return mqttClient.publish(MQTT_PUB_TOPIC, message); }
 
+bool mqttPublish(const char *topic, const char *message, bool retained) {
+    return mqttClient.publish(topic, message, retained);
+}
+
 uint32_t wifiDropCount() { return wifiDrops; }
 
 uint32_t mqttDropCount() { return mqttDrops; }

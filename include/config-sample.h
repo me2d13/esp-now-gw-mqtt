@@ -26,7 +26,10 @@
 #define LOG_FLUSH_COUNT_LIMIT 10    // Flush immediately when unsent logs reach this count
 
 // version which appears on the web page
-#define SW_VERSION "0.3" 
+#define SW_VERSION "0.5"
+
+// Signs commands from CML keypads, same value as in esp-now-cml-keypad. Without it they are refused.
+#define CML_SIGN_KEY "change-me"
 
 // Logging endpoint configuration (for SimpleJsonAppender)
 #define LOG_ENDPOINT_URL "http://your-server:5080/api/default/espnow/_json"
@@ -48,6 +51,8 @@
 0.1 - initial version
 0.2 - added NTP support & improved logging, OpenTelemetry support, WiFi retry logic
 0.3 - uploads logs in a separate task, automatic recovery from Wi-Fi/MQTT loss, watchdog, reset reason
+0.4 - commands from CML keypads
+0.5 - first message after a restart is no longer lost
 
 */
 

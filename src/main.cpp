@@ -9,6 +9,7 @@
 #include "config.h"
 #include <LittleFS.h>
 #include <ArduinoJson.h>
+#include "cmlKeypad.h"
 
 /*
  * OpenTelemetry Logging Example:
@@ -167,6 +168,10 @@ void onMqttMessage(char* topic, byte* payload, unsigned int length) {
 void setupSerialEspNow() {
   espNowSerial.setRxBufferSize(SERIAL_RX_BUFFER_SIZE); // must come before begin()
   espNowSerial.begin(SERIAL_BAUDRATE, SERIAL_8N1, PIN_ESPNOW_SERIAL_RX, PIN_ESPNOW_SERIAL_TX);
+  // While the pins start up the transmitter may receive a stray byte. End that line, otherwise
+  // the first real message would be joined to it and lost.
+  delay(10);
+  espNowSerial.println();
   logger.print("Serial1 started, pins RX: ");
   logger.print(PIN_ESPNOW_SERIAL_RX);
   logger.print(", TX: ");
@@ -194,6 +199,9 @@ void checkTransmitter() {
   }
 }
 
+// Answers to keypads. Only loop() may write here, see webQueue.
+static void sendLineToTransmitter(const char* line) { espNowSerial.println(line); }
+
 static void handleTransmitterMessage(const char* line) {
   espNowDoc->clear();
   DeserializationError err = deserializeJson(*espNowDoc, line);
@@ -205,7 +213,10 @@ static void handleTransmitterMessage(const char* line) {
 
   const char* type = (*espNowDoc)["type"] | "";
 
-  if (strcmp(type, "data") == 0) {
+  if (strcmp(type, "data") == 0 && !(*espNowDoc)["message"]["cml"].isNull()) {
+    handleCmlMessage((*espNowDoc)["message"], (*espNowDoc)["mac"] | "", sendLineToTransmitter);
+
+  } else if (strcmp(type, "data") == 0) {
     // Forward only the inner message payload to MQTT
     String payload;
     serializeJson((*espNowDoc)["message"], payload);

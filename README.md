@@ -1,7 +1,7 @@
 # esp-now-gw-mqtt
 
 PlatformIO project for an ESP32 (`upesy_wroom`). It connects MQTT to the ESP-NOW transmitter,
-which talks to the garden gate relay. Current version: **0.3**.
+which talks to the garden gate relay. Current version: **0.5**.
 
 ## Background
 
@@ -14,6 +14,7 @@ This is one part of home automation project which can control relay(s) over
 * esp-now-gw-transmitter - mqtt<->esp-now bridge - esp-now part
 * esp-now-relay - controls relay to open gate or do another action
 * esp-now-relay-remote - battery powered ESP32-C6 device to control relay e.g. from car
+* esp-now-cml-keypad - battery powered keypad that sends CML commands through this bridge
 
 ## How it works
 
@@ -29,6 +30,8 @@ because a duplicate push would reverse the gate.
 | `/esp-now/gw/send` | to gateway | JSON for the transmitter, at most 499 characters |
 | `/esp-now/gw/receive` | from gateway | messages received from the relay |
 | `/esp-now/gw/status` | from gateway | retained `online` / `offline` |
+| `/cml/<number>` | from gateway | command typed on a CML keypad, empty message |
+| `/devices/<keypad name>/status` | from gateway | retained, battery voltage and last command of a keypad |
 | `/esp-now/gw/log`, `log` | from gateway | IP address after each MQTT connection |
 
 | Web address | Purpose |
@@ -41,6 +44,16 @@ because a duplicate push would reverse the gate.
 | `POST /api/send` | same JSON as `/esp-now/gw/send`; 400 = missing or too long, 503 = busy |
 
 For about 3 minutes after power-on the transmitter stays in Wi-Fi mode and does not send commands to the relay.
+
+## CML keypads
+
+Messages with a `cml` field come from esp-now-cml-keypad. The gateway does not put them on `/esp-now/gw/receive`.
+It checks the signature and the counter, publishes `/cml/<number>` and sends a signed answer back.
+Each counter is run at most once, also after a restart, so a repeated or recorded message does nothing.
+The rules are in `include/cmlProtocol.h`, the same file as in esp-now-cml-keypad. Its tests are in that repo.
+
+`CML_SIGN_KEY` in `config.h` must be the same as in the keypad. Without it keypad commands are refused.
+In the log search for `CML:`.
 
 ## Wiring and power
 

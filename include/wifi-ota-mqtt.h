@@ -15,6 +15,9 @@ bool isMqttConnected();
 // Publish a message received from the radio. Returns false if it could not be sent.
 bool mqttSend(const char *message);
 
+// Publish to any topic. Returns false if it could not be sent.
+bool mqttPublish(const char *topic, const char *message, bool retained);
+
 // How often each connection was lost since boot
 uint32_t wifiDropCount();
 uint32_t mqttDropCount();
